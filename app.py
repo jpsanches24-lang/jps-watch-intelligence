@@ -9,14 +9,39 @@ st.set_page_config(
     layout="wide"
 )
 
+BASE_DIR = Path(__file__).resolve().parent
+CSV_FILE = BASE_DIR / "watches.csv"
+
 @st.cache_data
 def load_watches():
-    file = Path("watches.csv")
-    if not file.exists():
+    if not CSV_FILE.exists():
         return []
 
-    with open(file, "r", encoding="utf-8-sig") as f:
-        return list(csv.DictReader(f))
+    with open(CSV_FILE, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+
+        if not reader.fieldnames:
+            return []
+
+        reader.fieldnames = [
+            name.strip().lower() for name in reader.fieldnames
+        ]
+
+        required = [
+            "brand", "model", "reference",
+            "category", "data_status"
+        ]
+
+        if not all(col in reader.fieldnames for col in required):
+            return []
+
+        return [
+            {
+                key: (row.get(key) or "").strip()
+                for key in required
+            }
+            for row in reader
+        ]
 
 watches = load_watches()
 
@@ -27,35 +52,33 @@ st.divider()
 st.header("Watch Market Scanner")
 
 if not watches:
-    st.error("Watch database not found or empty.")
+    st.error("Watch database unavailable. Check watches.csv.")
 else:
     brands = sorted(set(w["brand"] for w in watches))
     categories = sorted(set(w["category"] for w in watches))
 
-    search = st.text_input(
-        "Search by brand, model or reference"
-    )
+    search = st.text_input("Search brand, model or reference")
 
     brand_filter = st.selectbox(
-        "Filter by brand",
+        "Brand",
         ["All brands"] + brands
     )
 
     category_filter = st.selectbox(
-        "Filter by category",
+        "Category",
         ["All categories"] + categories
     )
 
     filtered = []
 
     for w in watches:
-        text = (
+        searchable = (
             w["brand"] + " " +
             w["model"] + " " +
             w["reference"]
         ).lower()
 
-        if search.lower() not in text:
+        if search.lower() not in searchable:
             continue
 
         if brand_filter != "All brands" and w["brand"] != brand_filter:
@@ -81,15 +104,13 @@ else:
 
         st.subheader("Watch Profile")
 
-        c1, c2 = st.columns(2)
-        c1.metric("Brand", selected["brand"])
-        c2.metric("Reference", selected["reference"])
+        col1, col2 = st.columns(2)
+        col1.metric("Brand", selected["brand"])
+        col2.metric("Reference", selected["reference"])
 
         st.write("**Model:**", selected["model"])
         st.write("**Category:**", selected["category"])
         st.write("**Data status:**", selected["data_status"])
-    else:
-        st.warning("No watches found.")
 
 st.divider()
 st.header("Opportunity Calculator")
@@ -102,7 +123,6 @@ with col1:
         min_value=0.0,
         value=5000.0
     )
-
     expenses = st.number_input(
         "Additional costs (USD)",
         min_value=0.0,
@@ -115,7 +135,6 @@ with col2:
         min_value=0.0,
         value=6500.0
     )
-
     commission = st.number_input(
         "Sales fees (USD)",
         min_value=0.0,
@@ -124,11 +143,7 @@ with col2:
 
 total_cost = purchase + expenses
 profit = resale - commission - total_cost
-
-margin = (
-    profit / total_cost * 100
-    if total_cost > 0 else 0
-)
+margin = profit / total_cost * 100 if total_cost > 0 else 0
 
 st.divider()
 st.subheader("Investment Analysis")
@@ -149,9 +164,7 @@ st.divider()
 st.header("JPS Intelligence")
 
 st.write(
-    "Watch catalog connected successfully. "
-    "Market pricing and historical analytics "
-    "will be added in future versions."
+    "Watch catalog and investment analysis platform."
 )
 
-st.caption("JPS WATCH INTELLIGENCE | VERSION 0.2")
+st.caption("JPS WATCH INTELLIGENCE | VERSION 0.3")
