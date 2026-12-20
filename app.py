@@ -17,8 +17,10 @@ def load_watches():
     if not CSV_FILE.exists():
         return []
 
-    with open(CSV_FILE, "r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
+     with open(CSV_FILE, "r", encoding="utf-8-sig", newline="") as f:
+            content = (line for line in f if line.strip())
+            reader = csv.DictReader(content)
+
 
         if not reader.fieldnames:
             return []
