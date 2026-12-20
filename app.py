@@ -1,13 +1,15 @@
 
-import csv
 import json
 import urllib.request
-from pathlib import Path
+import urllib.parse
+from datetime import datetime, timezone
+from collections import Counter
 
 import streamlit as st
 
 # =========================================================
-# JPS WATCH INTELLIGENCE | VERSION 0.5
+# JPS WATCH INTELLIGENCE | VERSION 1.0
+# Supabase Data Engine
 # =========================================================
 
 st.set_page_config(
@@ -16,83 +18,84 @@ st.set_page_config(
     layout="wide"
 )
 
-BASE_DIR = Path(__file__).resolve().parent
-CSV_FILE = BASE_DIR / "watches.csv"
+SUPABASE_URL = "https://cmhirlkslsgcwqfqpbxv.supabase.co"
 API_URL = "https://api.frankfurter.dev/v2/rate/usd/brl"
 
 
 # =========================================================
-# DATA ENGINE
+# SUPABASE CONNECTION
 # =========================================================
 
-@st.cache_data(ttl=3600)
-def load_watches():
-
-    if not CSV_FILE.exists():
-        return [], "watches.csv was not found."
-
+def get_supabase_key():
     try:
-        with open(
-            CSV_FILE,
-            "r",
-            encoding="utf-8-sig",
-            newline=""
-        ) as file:
+        return st.secrets["SUPABASE_SERVICE_ROLE_KEY"]
+    except Exception:
+        return None
 
-            reader = csv.DictReader(file)
 
-            if not reader.fieldnames:
-                return [], "CSV has no headers."
+def supabase_get(table, params=None):
+    key = get_supabase_key()
 
-            headers = [
-                str(name).strip().lower()
-                for name in reader.fieldnames
-            ]
+    if not key:
+        raise RuntimeError(
+            "SUPABASE_SERVICE_ROLE_KEY não configurada "
+            "nos Secrets do Streamlit."
+        )
 
-            required = [
-                "brand",
-                "model",
-                "reference",
-                "category",
-                "data_status"
-            ]
+    query = urllib.parse.urlencode(params or {}, doseq=True)
+    url = f"{SUPABASE_URL}/rest/v1/{table}"
 
-            missing = [
-                column for column in required
-                if column not in headers
-            ]
+    if query:
+        url += "?" + query
 
-            if missing:
-                return [], "Missing CSV columns: " + ", ".join(missing)
+    request = urllib.request.Request(
+        url,
+        headers={
+            "apikey": key,
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json"
+        }
+    )
 
-            rows = []
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
 
-            for raw_row in reader:
 
-                row = {}
+@st.cache_data(ttl=300)
+def load_database():
 
-                for key, value in raw_row.items():
+    watches = supabase_get(
+        "watches",
+        {
+            "select": "*",
+            "order": "brand.asc,reference.asc",
+            "limit": "2000"
+        }
+    )
 
-                    if key is not None:
-                        row[str(key).strip().lower()] = (
-                            value or ""
-                        ).strip()
+    listings = supabase_get(
+        "market_listings",
+        {
+            "select": "*",
+            "order": "observed_at.desc",
+            "limit": "5000"
+        }
+    )
 
-                if any(row.get(column, "") for column in required):
+    history = supabase_get(
+        "price_history",
+        {
+            "select": "*",
+            "order": "recorded_at.desc",
+            "limit": "10000"
+        }
+    )
 
-                    rows.append({
-                        column: row.get(column, "")
-                        for column in headers
-                    })
-
-            return rows, None
-
-    except Exception as error:
-        return [], f"Could not read watches.csv: {error}"
+    return watches, listings, history
 
 
 # =========================================================
-# AUTOMATIC CURRENCY ENGINE
+# CURRENCY ENGINE
 # =========================================================
 
 @st.cache_data(ttl=3600)
@@ -100,53 +103,90 @@ def get_usd_brl_rate():
 
     request = urllib.request.Request(
         API_URL,
-        headers={
-            "User-Agent": "JPS-Watch-Intelligence/0.5"
-        }
+        headers={"User-Agent": "JPS-Watch-Intelligence/1.0"}
     )
 
-    with urllib.request.urlopen(
-        request,
-        timeout=12
-    ) as response:
-
-        payload = json.loads(
-            response.read().decode("utf-8")
-        )
+    with urllib.request.urlopen(request, timeout=12) as response:
+        payload = json.loads(response.read().decode("utf-8"))
 
     rate = float(payload["rate"])
-    date = str(payload["date"])
 
     if rate <= 0:
         raise ValueError("Invalid exchange rate.")
 
-    return rate, date
+    return rate, str(payload["date"])
 
 
-watches, csv_error = load_watches()
+# =========================================================
+# LOAD DATA
+# =========================================================
 
 try:
+    watches, listings, history = load_database()
+    db_ok = True
+    db_error = None
 
+except Exception as error:
+    watches, listings, history = [], [], []
+    db_ok = False
+    db_error = str(error)
+
+try:
     usd_brl, fx_date = get_usd_brl_rate()
-
-    fx_source_ok = True
+    fx_ok = True
     fx_error = None
 
 except Exception as error:
-
     usd_brl = 5.50
     fx_date = None
-    fx_source_ok = False
+    fx_ok = False
     fx_error = str(error)
 
 
+watch_map = {
+    w["id"]: w
+    for w in watches
+    if w.get("id")
+}
+
+listings_by_watch = {}
+
+for listing in listings:
+    watch_id = listing.get("watch_id")
+    if watch_id:
+        listings_by_watch.setdefault(watch_id, []).append(listing)
+
+
+history_by_watch = {}
+
+for record in history:
+    watch_id = record.get("watch_id")
+    if watch_id:
+        history_by_watch.setdefault(watch_id, []).append(record)
+
+
+def money(value, currency="USD"):
+    try:
+        value = float(value)
+        return f"{currency} {value:,.2f}"
+    except (ValueError, TypeError):
+        return "—"
+
+
+def watch_label(watch):
+    return (
+        f'{watch.get("brand", "")} | '
+        f'{watch.get("model", "")} | '
+        f'{watch.get("reference", "")}'
+    )
+
+
 # =========================================================
-# SIDEBAR NAVIGATION
+# SIDEBAR
 # =========================================================
 
 st.sidebar.title("⌚ JPS WATCH INTELLIGENCE")
-
-st.sidebar.caption("INTELLIGENCE MODULES")
+st.sidebar.caption("GLOBAL WATCH MARKET ANALYTICS")
 
 page = st.sidebar.radio(
     "Navigation",
@@ -163,43 +203,33 @@ page = st.sidebar.radio(
 
 st.sidebar.divider()
 
-if fx_source_ok:
-
-    st.sidebar.metric(
-        "USD / BRL",
-        f"R$ {usd_brl:,.4f}"
-    )
-
-    st.sidebar.caption(
-        f"Reference date: {fx_date}"
-    )
-
+if fx_ok:
+    st.sidebar.metric("USD / BRL", f"R$ {usd_brl:,.4f}")
+    st.sidebar.caption(f"Reference date: {fx_date}")
 else:
+    st.sidebar.warning("Automatic FX unavailable")
+    st.sidebar.caption("Temporary fallback: R$ 5.50")
 
-    st.sidebar.warning(
-        "Automatic FX quote unavailable."
-    )
+if db_ok:
+    st.sidebar.success("Supabase connected")
+else:
+    st.sidebar.error("Supabase connection error")
 
-    st.sidebar.caption(
-        "Using temporary fallback of R$ 5.50."
-    )
-
-st.sidebar.caption(
-    "JPS WATCH INTELLIGENCE | VERSION 0.5"
-)
+st.sidebar.caption("JPS WATCH INTELLIGENCE | VERSION 1.0")
 
 
 # =========================================================
-# MAIN HEADER
+# HEADER
 # =========================================================
 
 st.title("⌚ JPS WATCH INTELLIGENCE")
-
-st.caption(
-    "GLOBAL WATCH MARKET ANALYTICS"
-)
-
+st.caption("GLOBAL WATCH MARKET ANALYTICS")
 st.divider()
+
+if not db_ok:
+    st.error("Não foi possível carregar o banco Supabase.")
+    st.code(db_error)
+    st.stop()
 
 
 # =========================================================
@@ -210,96 +240,66 @@ if page == "Dashboard":
 
     st.header("Global Market Overview")
 
-    if csv_error:
+    total_watches = len(watches)
+    total_brands = len({
+        w.get("brand") for w in watches if w.get("brand")
+    })
+    total_listings = len(listings)
+    active_listings = sum(
+        1 for x in listings
+        if str(x.get("status", "")).lower() == "active"
+    )
 
-        st.error(csv_error)
+    c1, c2, c3, c4 = st.columns(4)
 
-    else:
-
-        total_watches = len(watches)
-
-        total_brands = len({
-            w.get("brand", "")
-            for w in watches
-            if w.get("brand")
-        })
-
-        total_categories = len({
-            w.get("category", "")
-            for w in watches
-            if w.get("category")
-        })
-
-        c1, c2, c3 = st.columns(3)
-
-        c1.metric(
-            "Total Watches",
-            total_watches
-        )
-
-        c2.metric(
-            "Brands",
-            total_brands
-        )
-
-        c3.metric(
-            "Categories",
-            total_categories
-        )
-
-        st.divider()
-
-        st.subheader("Catalog Coverage")
-
-        if watches:
-
-            brand_counts = {}
-
-            for watch in watches:
-
-                brand = watch.get(
-                    "brand",
-                    "Unknown"
-                ) or "Unknown"
-
-                brand_counts[brand] = (
-                    brand_counts.get(brand, 0) + 1
-                )
-
-            chart_data = {
-                "Brand": list(brand_counts.keys()),
-                "References": list(brand_counts.values())
-            }
-
-            st.bar_chart(
-                chart_data,
-                x="Brand",
-                y="References"
-            )
-
-        else:
-
-            st.info("The watch catalog is empty.")
+    c1.metric("Watch References", total_watches)
+    c2.metric("Brands", total_brands)
+    c3.metric("Market Listings", total_listings)
+    c4.metric("Active Listings", active_listings)
 
     st.divider()
 
-    st.subheader("Platform Status")
+    st.subheader("Catalog Coverage")
 
-    st.success(
-        "JPS Intelligence Engine operational"
+    brand_counts = Counter(
+        w.get("brand", "Unknown") for w in watches
     )
 
-    if fx_source_ok:
-
-        st.caption(
-            f"Currency feed connected. Latest reference date: {fx_date}."
+    if brand_counts:
+        st.bar_chart(
+            {
+                "Brand": list(brand_counts.keys()),
+                "References": list(brand_counts.values())
+            },
+            x="Brand",
+            y="References"
         )
 
+    st.divider()
+
+    st.subheader("Market Data")
+
+    if listings:
+        currency_counts = Counter(
+            x.get("currency", "Unknown") for x in listings
+        )
+
+        st.write("Listings by currency")
+        st.dataframe(
+            [
+                {"Currency": k, "Listings": v}
+                for k, v in currency_counts.items()
+            ],
+            use_container_width=True,
+            hide_index=True
+        )
     else:
+        st.info("No market listings available.")
 
-        st.warning(
-            "Currency feed temporarily unavailable."
-        )
+    st.caption(
+        "Listing prices represent asking prices, "
+        "not confirmed transaction prices."
+    )
 
 
 # =========================================================
@@ -310,145 +310,177 @@ elif page == "Watch Market Scanner":
 
     st.header("Watch Market Scanner")
 
-    if csv_error:
+    search = st.text_input("Search brand, model or reference")
 
-        st.error(csv_error)
+    brands = sorted({
+        w.get("brand", "") for w in watches if w.get("brand")
+    })
 
-    elif not watches:
+    categories = sorted({
+        w.get("category", "")
+        for w in watches if w.get("category")
+    })
 
-        st.warning(
-            "No watch references are available."
+    c1, c2 = st.columns(2)
+
+    with c1:
+        brand_filter = st.selectbox("Brand", ["All"] + brands)
+
+    with c2:
+        category_filter = st.selectbox(
+            "Category", ["All"] + categories
         )
 
-    else:
+    query = search.strip().lower()
+    filtered = []
 
-        search = st.text_input(
-            "Search brand, model or reference"
+    for watch in watches:
+
+        searchable = " ".join([
+            str(watch.get("brand", "")),
+            str(watch.get("model", "")),
+            str(watch.get("reference", ""))
+        ]).lower()
+
+        if query and query not in searchable:
+            continue
+
+        if brand_filter != "All" and watch.get("brand") != brand_filter:
+            continue
+
+        if (
+            category_filter != "All"
+            and watch.get("category") != category_filter
+        ):
+            continue
+
+        filtered.append(watch)
+
+    st.metric("Matching Watches", len(filtered))
+
+    if filtered:
+
+        st.dataframe(
+            [
+                {
+                    "Brand": w.get("brand"),
+                    "Model": w.get("model"),
+                    "Reference": w.get("reference"),
+                    "Category": w.get("category"),
+                    "Movement": w.get("movement"),
+                    "Year": w.get("release_year"),
+                    "Data Status": w.get("data_status")
+                }
+                for w in filtered
+            ],
+            use_container_width=True,
+            hide_index=True
         )
 
-        brands = sorted({
-            w.get("brand", "")
-            for w in watches
-            if w.get("brand")
-        })
+        selected = st.selectbox(
+            "Select watch profile",
+            filtered,
+            format_func=watch_label
+        )
 
-        categories = sorted({
-            w.get("category", "")
-            for w in watches
-            if w.get("category")
-        })
+        st.divider()
+        st.subheader("Watch Profile")
 
-        col1, col2 = st.columns(2)
+        a, b, c = st.columns(3)
 
-        with col1:
+        a.metric("Brand", selected.get("brand", "—"))
+        b.metric("Reference", selected.get("reference", "—"))
+        c.metric("Category", selected.get("category", "—"))
 
-            brand_filter = st.selectbox(
-                "Brand",
-                ["All"] + brands
+        st.write("**Model:**", selected.get("model", "—"))
+        st.write("**Movement:**", selected.get("movement") or "Not informed")
+        st.write("**Release year:**", selected.get("release_year") or "Not informed")
+        st.write("**Data status:**", selected.get("data_status", "—"))
+
+        st.divider()
+        st.subheader("Market Listings")
+
+        watch_listings = listings_by_watch.get(selected["id"], [])
+
+        if watch_listings:
+
+            rows = []
+
+            for item in watch_listings:
+                rows.append({
+                    "Source": item.get("source"),
+                    "Seller": item.get("seller"),
+                    "Condition": item.get("condition"),
+                    "Price": money(
+                        item.get("asking_price"),
+                        item.get("currency", "USD")
+                    ),
+                    "Location": item.get("location"),
+                    "Status": item.get("status"),
+                    "Listing URL": item.get("listing_url")
+                })
+
+            st.dataframe(
+                rows,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Listing URL": st.column_config.LinkColumn(
+                        "Original Listing"
+                    )
+                }
             )
 
-        with col2:
+            prices = []
 
-            category_filter = st.selectbox(
-                "Category",
-                ["All"] + categories
-            )
+            for item in watch_listings:
+                if (
+                    item.get("asking_price") is not None
+                    and item.get("currency") == "USD"
+                ):
+                    prices.append(float(item["asking_price"]))
 
-        filtered = []
+            if prices:
+                p1, p2, p3 = st.columns(3)
+                p1.metric("Lowest USD Asking", money(min(prices)))
+                p2.metric("Highest USD Asking", money(max(prices)))
+                p3.metric(
+                    "Average USD Asking",
+                    money(sum(prices) / len(prices))
+                )
 
-        query = search.strip().lower()
+        else:
+            st.info("No listings for this reference.")
 
-        for watch in watches:
+        st.divider()
+        st.subheader("Price History")
 
-            searchable = " ".join([
-                watch.get("brand", ""),
-                watch.get("model", ""),
-                watch.get("reference", "")
-            ]).lower()
+        watch_history = history_by_watch.get(selected["id"], [])
 
-            if query and query not in searchable:
-                continue
-
-            if (
-                brand_filter != "All"
-                and watch.get("brand") != brand_filter
-            ):
-                continue
-
-            if (
-                category_filter != "All"
-                and watch.get("category") != category_filter
-            ):
-                continue
-
-            filtered.append(watch)
-
-        st.metric(
-            "Matching Watches",
-            len(filtered)
-        )
-
-        if filtered:
+        if watch_history:
 
             st.dataframe(
                 [
                     {
-                        "brand": w.get("brand", ""),
-                        "model": w.get("model", ""),
-                        "reference": w.get("reference", ""),
-                        "category": w.get("category", ""),
-                        "data_status": w.get("data_status", "")
+                        "Date": x.get("recorded_at"),
+                        "Price": money(
+                            x.get("price"),
+                            x.get("currency", "USD")
+                        ),
+                        "Price Type": x.get("price_type"),
+                        "Source": x.get("source")
                     }
-                    for w in filtered
+                    for x in watch_history
                 ],
                 use_container_width=True,
                 hide_index=True
             )
 
-            selected = st.selectbox(
-                "Select a watch for profile",
-                filtered,
-                format_func=lambda w: (
-                    f'{w.get("brand", "")} | '
-                    f'{w.get("model", "")} | '
-                    f'{w.get("reference", "")}'
-                )
-            )
-
-            st.subheader("Watch Profile")
-
-            p1, p2, p3 = st.columns(3)
-
-            p1.metric(
-                "Brand",
-                selected.get("brand", "—")
-            )
-
-            p2.metric(
-                "Reference",
-                selected.get("reference", "—")
-            )
-
-            p3.metric(
-                "Category",
-                selected.get("category", "—")
-            )
-
-            st.write(
-                "**Model:**",
-                selected.get("model", "—")
-            )
-
-            st.write(
-                "**Data status:**",
-                selected.get("data_status", "—")
-            )
-
         else:
+            st.info("No price history available.")
 
-            st.info(
-                "No watches match the selected filters."
-            )
+    else:
+        st.info("No watches match the selected filters.")
 
 
 # =========================================================
@@ -458,88 +490,46 @@ elif page == "Watch Market Scanner":
 elif page == "Currency Intelligence":
 
     st.header("Currency Intelligence")
+    st.subheader("USD / BRL Exchange Rate")
 
-    st.subheader(
-        "USD / BRL Exchange Rate"
-    )
-
-    if fx_source_ok:
-
-        st.success(
-            "Automatic exchange-rate feed connected."
-        )
-
-        st.metric(
-            "USD / BRL",
-            f"R$ {usd_brl:,.4f}"
-        )
-
-        st.caption(
-            f"Reference rate published on {fx_date}. "
-            "Source: Frankfurter API."
-        )
-
+    if fx_ok:
+        st.success("Automatic exchange-rate feed connected.")
+        st.metric("USD / BRL", f"R$ {usd_brl:,.4f}")
+        st.caption(f"Reference date: {fx_date} | Frankfurter API")
     else:
+        st.error("Automatic exchange rate unavailable.")
+        st.caption(fx_error)
 
-        st.error(
-            "Could not retrieve the automatic exchange rate."
-        )
-
-        st.caption(
-            f"Technical detail: {fx_error}"
-        )
-
-        st.info(
-            "A temporary manual rate is available below."
-        )
-
-    if st.button("Refresh exchange rate now"):
-
+    if st.button("Refresh exchange rate"):
         get_usd_brl_rate.clear()
-
         st.rerun()
 
     st.divider()
-
-    st.subheader(
-        "Currency Converter"
-    )
+    st.subheader("Currency Converter")
 
     amount_usd = st.number_input(
         "Amount in USD",
         min_value=0.0,
         value=1000.0,
-        step=100.0,
-        format="%.2f"
+        step=100.0
     )
 
-    if not fx_source_ok:
-
+    if not fx_ok:
         usd_brl = st.number_input(
-            "Temporary manual USD / BRL rate",
+            "Manual USD / BRL rate",
             min_value=0.0001,
             value=5.50,
-            step=0.01,
-            format="%.4f"
+            step=0.01
         )
 
     brl_value = amount_usd * usd_brl
 
-    c1, c2 = st.columns(2)
-
-    c1.metric(
-        "USD Value",
-        f"US$ {amount_usd:,.2f}"
-    )
-
-    c2.metric(
-        "BRL Equivalent",
-        f"R$ {brl_value:,.2f}"
-    )
+    a, b = st.columns(2)
+    a.metric("USD Value", money(amount_usd))
+    b.metric("BRL Equivalent", money(brl_value, "BRL"))
 
     st.caption(
-        "Rates are reference rates, not live trading quotes. "
-        "Bank spreads, taxes and payment fees are not included."
+        "Reference rate only. Bank spreads, taxes and fees excluded."
     )
 
 
@@ -551,39 +541,24 @@ elif page == "Opportunity Calculator":
 
     st.header("Opportunity Calculator")
 
-    if fx_source_ok:
-
-        st.caption(
-            f"Automatic reference exchange rate: "
-            f"R$ {usd_brl:,.4f} ({fx_date})"
-        )
-
+    if fx_ok:
+        st.caption(f"USD / BRL: R$ {usd_brl:,.4f} | {fx_date}")
     else:
-
-        st.warning(
-            "Automatic exchange rate unavailable. "
-            "Using manual fallback."
-        )
-
         usd_brl = st.number_input(
             "USD / BRL exchange rate",
             min_value=0.0001,
-            value=5.50,
-            step=0.01,
-            format="%.4f"
+            value=5.50
         )
 
-    col1, col2 = st.columns(2)
+    a, b = st.columns(2)
 
-    with col1:
-
+    with a:
         purchase = st.number_input(
             "Acquisition price (USD)",
             min_value=0.0,
             value=5000.0,
             step=100.0
         )
-
         expenses = st.number_input(
             "Additional costs (USD)",
             min_value=0.0,
@@ -591,15 +566,13 @@ elif page == "Opportunity Calculator":
             step=50.0
         )
 
-    with col2:
-
+    with b:
         resale = st.number_input(
             "Expected resale price (USD)",
             min_value=0.0,
             value=6500.0,
             step=100.0
         )
-
         commission_pct = st.number_input(
             "Sales commission (%)",
             min_value=0.0,
@@ -609,79 +582,32 @@ elif page == "Opportunity Calculator":
         )
 
     total_cost = purchase + expenses
-
-    commission_value = (
-        resale * commission_pct / 100
-    )
-
-    net_resale = resale - commission_value
-
+    commission = resale * commission_pct / 100
+    net_resale = resale - commission
     profit = net_resale - total_cost
 
-    roi = (
-        profit / total_cost * 100
-        if total_cost > 0
-        else 0.0
-    )
+    roi = profit / total_cost * 100 if total_cost else 0
 
     st.divider()
-
     st.subheader("Investment Analysis")
 
-    a, b, c = st.columns(3)
+    x, y, z = st.columns(3)
 
-    a.metric(
-        "Total Cost",
-        f"US$ {total_cost:,.2f}"
-    )
+    x.metric("Total Cost", money(total_cost))
+    y.metric("Estimated Profit", money(profit))
+    z.metric("Return on Cost", f"{roi:.2f}%")
 
-    b.metric(
-        "Estimated Profit",
-        f"US$ {profit:,.2f}"
-    )
-
-    c.metric(
-        "Return on Cost",
-        f"{roi:.2f}%"
-    )
-
-    st.write(
-        f"**Commission:** US$ {commission_value:,.2f}"
-    )
-
-    st.write(
-        f"**Net Resale Value:** US$ {net_resale:,.2f}"
-    )
-
-    st.write(
-        f"**Total Cost (BRL):** R$ {total_cost * usd_brl:,.2f}"
-    )
-
-    st.write(
-        f"**Estimated Profit (BRL):** R$ {profit * usd_brl:,.2f}"
-    )
-
-    st.write(
-        f"**Net Resale Value (BRL):** R$ {net_resale * usd_brl:,.2f}"
-    )
+    st.write("**Commission:**", money(commission))
+    st.write("**Net Resale:**", money(net_resale))
+    st.write("**Total Cost BRL:**", money(total_cost * usd_brl, "BRL"))
+    st.write("**Estimated Profit BRL:**", money(profit * usd_brl, "BRL"))
 
     if profit > 0:
-
-        st.success(
-            "Positive estimated profit."
-        )
-
+        st.success("Positive estimated profit.")
     elif profit < 0:
-
-        st.error(
-            "Estimated loss."
-        )
-
+        st.error("Estimated loss.")
     else:
-
-        st.warning(
-            "Break-even operation."
-        )
+        st.warning("Break-even operation.")
 
 
 # =========================================================
@@ -692,66 +618,41 @@ elif page == "Liquidity Ranking":
 
     st.header("Liquidity Ranking")
 
-    st.caption(
-        "Catalog coverage is not the same as verified market liquidity."
+    st.info(
+        "This module currently measures listing coverage, "
+        "not actual liquidity or sales velocity."
     )
 
-    if csv_error:
+    ranking = []
 
-        st.error(csv_error)
+    for watch in watches:
 
-    elif not watches:
+        count = len(listings_by_watch.get(watch["id"], []))
 
-        st.info(
-            "Add watch references to watches.csv to begin."
-        )
+        ranking.append({
+            "Brand": watch.get("brand"),
+            "Model": watch.get("model"),
+            "Reference": watch.get("reference"),
+            "Active Listings": count
+        })
 
-    else:
+    ranking.sort(
+        key=lambda x: x["Active Listings"],
+        reverse=True
+    )
 
-        brand_counts = {}
+    st.subheader("Market Listing Coverage")
 
-        for watch in watches:
+    st.dataframe(
+        ranking,
+        use_container_width=True,
+        hide_index=True
+    )
 
-            brand = watch.get(
-                "brand",
-                "Unknown"
-            ) or "Unknown"
-
-            brand_counts[brand] = (
-                brand_counts.get(brand, 0) + 1
-            )
-
-        ranking = sorted(
-            brand_counts.items(),
-            key=lambda item: item[1],
-            reverse=True
-        )
-
-        st.subheader(
-            "Catalog Representation by Brand"
-        )
-
-        st.dataframe(
-            [
-                {
-                    "Rank": index,
-                    "Brand": brand,
-                    "Catalog References": count
-                }
-                for index, (brand, count)
-                in enumerate(ranking, start=1)
-            ],
-            use_container_width=True,
-            hide_index=True
-        )
-
-        st.info(
-            "A true liquidity ranking requires sales volume, "
-            "average days to sell, completed transaction prices "
-            "and listing turnover. Those fields are not currently "
-            "present in watches.csv, so no market-liquidity score "
-            "is being invented."
-        )
+    st.caption(
+        "A true liquidity score requires completed sales, "
+        "turnover and days-to-sell data."
+    )
 
 
 # =========================================================
@@ -762,90 +663,54 @@ elif page == "Intelligence Report":
 
     st.header("Intelligence Report")
 
-    st.caption(
-        "Current catalog and platform summary"
-    )
+    total = len(watches)
+    total_listings = len(listings)
+    total_history = len(history)
 
-    if csv_error:
+    brands = sorted({
+        w.get("brand") for w in watches if w.get("brand")
+    })
 
-        st.error(csv_error)
+    categories = sorted({
+        w.get("category") for w in watches if w.get("category")
+    })
 
-    else:
+    a, b, c = st.columns(3)
 
-        total = len(watches)
-
-        brands = sorted({
-            w.get("brand", "")
-            for w in watches
-            if w.get("brand")
-        })
-
-        categories = sorted({
-            w.get("category", "")
-            for w in watches
-            if w.get("category")
-        })
-
-        st.subheader(
-            "Catalog Summary"
-        )
-
-        st.write(
-            f"**Total references:** {total}"
-        )
-
-        st.write(
-            f"**Brands represented:** {len(brands)}"
-        )
-
-        st.write(
-            f"**Categories represented:** {len(categories)}"
-        )
-
-        st.write(
-            "**Brands:** "
-            + (", ".join(brands) if brands else "None")
-        )
-
-        st.write(
-            "**Categories:** "
-            + (", ".join(categories) if categories else "None")
-        )
-
-        st.divider()
-
-        st.subheader(
-            "Data Limitations"
-        )
-
-        st.write(
-            "The current catalog is a reference database. "
-            "Live market prices, completed sales, historical "
-            "price series and verified liquidity indicators "
-            "have not yet been connected."
-        )
+    a.metric("Watch References", total)
+    b.metric("Market Listings", total_listings)
+    c.metric("Price History Records", total_history)
 
     st.divider()
 
-    st.subheader(
-        "Platform Status"
+    st.subheader("Catalog Summary")
+
+    st.write(f"**Brands represented:** {len(brands)}")
+    st.write(f"**Categories represented:** {len(categories)}")
+    st.write("**Brands:**", ", ".join(brands))
+
+    st.divider()
+
+    st.subheader("Data Quality")
+
+    missing_movement = sum(
+        1 for w in watches if not w.get("movement")
     )
 
-    st.success(
-        "JPS Intelligence Engine operational"
+    missing_year = sum(
+        1 for w in watches if not w.get("release_year")
     )
 
-    if fx_source_ok:
+    st.write(f"References without movement: {missing_movement}")
+    st.write(f"References without release year: {missing_year}")
 
-        st.write(
-            f"**Currency feed:** Connected — {fx_date}"
-        )
+    st.divider()
 
-    else:
+    st.subheader("Platform Status")
 
-        st.write(
-            "**Currency feed:** Temporarily unavailable"
-        )
+    st.success("Supabase connected")
+    st.write(f"**Database:** {SUPABASE_URL}")
+    st.write(f"**Currency feed:** {'Connected' if fx_ok else 'Unavailable'}")
 
 
 # =========================================================
@@ -854,10 +719,5 @@ elif page == "Intelligence Report":
 
 st.divider()
 
-st.caption(
-    "JPS WATCH INTELLIGENCE | VERSION 0.5"
-)
-
-st.caption(
-    "Global Watch Market Analytics Platform"
-)
+st.caption("JPS WATCH INTELLIGENCE | VERSION 1.0")
+st.caption("Global Watch Market Analytics Platform")
